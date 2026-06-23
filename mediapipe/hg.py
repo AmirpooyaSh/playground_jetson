@@ -11,40 +11,19 @@ import math
 # -----------------------------
 # Settings
 # -----------------------------
-CAMERA_INDEX = None       # None = auto-find camera. Or set to 0, 1, 2, ...
+CAMERA_INDEX = 1          # your working camera from the log
 FRAME_WIDTH = 640
 FRAME_HEIGHT = 480
 FRAME_FPS = 30
 
-PERSON_BOX_MARGIN = 0.25  # expand person crop box by 25%
-CROP_UPSCALE = 2.0        # upscale person crop before hand detection
-
-MIN_POSE_VISIBILITY = 0.35
+CROP_UPSCALE = 2.5        # increase to 3.0 if hands are still too small
+MIN_FACE_CONF = 0.45
 MIN_HAND_DETECTION = 0.35
 MIN_HAND_TRACKING = 0.35
 
 
 # -----------------------------
-# Camera finder
-# -----------------------------
-def find_camera(max_index=10):
-    for i in range(max_index):
-        print("Trying camera index:", i)
-        cap = cv2.VideoCapture(i)
-
-        if cap.isOpened():
-            ret, frame = cap.read()
-            if ret and frame is not None:
-                print("[OK] Using camera index:", i)
-                return cap, i
-
-        cap.release()
-
-    return None, None
-
-
-# -----------------------------
-# Utility functions
+# Utilities
 # -----------------------------
 def distance(a, b):
     return math.sqrt((a.x - b.x) ** 2 + (a.y - b.y) ** 2)
@@ -52,7 +31,7 @@ def distance(a, b):
 
 def resize_to_height(img, target_h):
     h, w = img.shape[:2]
-    if h == 0:
+    if h <= 0:
         return img
 
     scale = float(target_h) / float(h)
@@ -60,48 +39,70 @@ def resize_to_height(img, target_h):
     return cv2.resize(img, (new_w, target_h))
 
 
-def draw_text_box(img, text, org, color=(0, 255, 0)):
-    x, y = org
+def draw_text(img, text, pos, color=(0, 255, 0), scale=0.7):
     cv2.putText(
         img,
         text,
-        (x, y),
+        pos,
         cv2.FONT_HERSHEY_SIMPLEX,
-        0.7,
+        scale,
         color,
         2
     )
 
 
-def get_person_bbox_from_pose(pose_landmarks, frame_w, frame_h):
-    xs = []
-    ys = []
+def get_face_bbox(detection, img_w, img_h):
+    bbox = detection.location_data.relative_bounding_box
 
-    for lm in pose_landmarks.landmark:
-        if lm.visibility >= MIN_POSE_VISIBILITY:
-            xs.append(lm.x)
-            ys.append(lm.y)
+    x1 = int(bbox.xmin * img_w)
+    y1 = int(bbox.ymin * img_h)
+    w = int(bbox.width * img_w)
+    h = int(bbox.height * img_h)
 
-    if len(xs) < 5:
+    x2 = x1 + w
+    y2 = y1 + h
+
+    x1 = max(0, x1)
+    y1 = max(0, y1)
+    x2 = min(img_w - 1, x2)
+    y2 = min(img_h - 1, y2)
+
+    return x1, y1, x2, y2
+
+
+def make_person_crop_from_face(face_box, img_w, img_h):
+    """
+    MediaPipe 0.8.9 does not have a simple built-in person detector.
+    So this uses the face box as proof that a human is present,
+    then expands around the face to include upper body and hands.
+    """
+
+    fx1, fy1, fx2, fy2 = face_box
+
+    face_w = fx2 - fx1
+    face_h = fy2 - fy1
+
+    if face_w <= 0 or face_h <= 0:
         return None
 
-    x_min = min(xs)
-    x_max = max(xs)
-    y_min = min(ys)
-    y_max = max(ys)
+    cx = int((fx1 + fx2) / 2)
+    cy = int((fy1 + fy2) / 2)
 
-    box_w = x_max - x_min
-    box_h = y_max - y_min
+    # Large upper-body crop around the face
+    crop_w = int(face_w * 7.0)
+    crop_h = int(face_h * 8.5)
 
-    x_min -= box_w * PERSON_BOX_MARGIN
-    x_max += box_w * PERSON_BOX_MARGIN
-    y_min -= box_h * PERSON_BOX_MARGIN
-    y_max += box_h * PERSON_BOX_MARGIN
+    x1 = cx - crop_w // 2
+    x2 = cx + crop_w // 2
 
-    x1 = int(max(0, x_min * frame_w))
-    y1 = int(max(0, y_min * frame_h))
-    x2 = int(min(frame_w - 1, x_max * frame_w))
-    y2 = int(min(frame_h - 1, y_max * frame_h))
+    # Start a bit above the face, go far below it
+    y1 = cy - int(face_h * 2.0)
+    y2 = cy + int(face_h * 6.5)
+
+    x1 = max(0, x1)
+    y1 = max(0, y1)
+    x2 = min(img_w - 1, x2)
+    y2 = min(img_h - 1, y2)
 
     if x2 <= x1 or y2 <= y1:
         return None
@@ -109,9 +110,6 @@ def get_person_bbox_from_pose(pose_landmarks, frame_w, frame_h):
     return x1, y1, x2, y2
 
 
-# -----------------------------
-# Finger state detection
-# -----------------------------
 def get_finger_states(hand_landmarks):
     lm = hand_landmarks.landmark
 
@@ -123,13 +121,13 @@ def get_finger_states(hand_landmarks):
         "pinky": False
     }
 
-    # Four fingers: tip should be above PIP joint
+    # Four fingers: tip higher than PIP joint
     fingers["index"] = lm[8].y < lm[6].y
     fingers["middle"] = lm[12].y < lm[10].y
     fingers["ring"] = lm[16].y < lm[14].y
     fingers["pinky"] = lm[20].y < lm[18].y
 
-    # Thumb: use distance from wrist as a simple orientation-independent rule
+    # Thumb: orientation-independent simple distance check
     wrist = lm[0]
     thumb_tip = lm[4]
     thumb_ip = lm[3]
@@ -183,18 +181,13 @@ def hand_bbox_on_image(hand_landmarks, img_w, img_h):
 
 
 # -----------------------------
-# Start camera
+# Camera
 # -----------------------------
-if CAMERA_INDEX is None:
-    cap, cam_index = find_camera()
-else:
-    cam_index = CAMERA_INDEX
-    cap = cv2.VideoCapture(cam_index)
+cap = cv2.VideoCapture(CAMERA_INDEX)
 
-if cap is None or not cap.isOpened():
-    print("[ERROR] Could not open camera.")
-    print("Check with:")
-    print("  ls /dev/video*")
+if not cap.isOpened():
+    print("[ERROR] Could not open camera index:", CAMERA_INDEX)
+    print("Try changing CAMERA_INDEX to 0, 1, or 2.")
     sys.exit(1)
 
 cap.set(cv2.CAP_PROP_FRAME_WIDTH, FRAME_WIDTH)
@@ -205,17 +198,13 @@ cap.set(cv2.CAP_PROP_FPS, FRAME_FPS)
 # -----------------------------
 # MediaPipe setup
 # -----------------------------
-mp_pose = mp.solutions.pose
+mp_face = mp.solutions.face_detection
 mp_hands = mp.solutions.hands
 mp_drawing = mp.solutions.drawing_utils
 
-pose = mp_pose.Pose(
-    static_image_mode=False,
-    model_complexity=0,
-    smooth_landmarks=True,
-    enable_segmentation=False,
-    min_detection_confidence=0.5,
-    min_tracking_confidence=0.5
+face_detector = mp_face.FaceDetection(
+    model_selection=1,  # 1 = better for farther faces
+    min_detection_confidence=MIN_FACE_CONF
 )
 
 hands = mp_hands.Hands(
@@ -226,7 +215,7 @@ hands = mp_hands.Hands(
     min_tracking_confidence=MIN_HAND_TRACKING
 )
 
-print("Running person crop + hand gesture recognition.")
+print("Running face/person crop + two-hand gesture recognition.")
 print("Press q to quit.")
 
 prev_time = time.time()
@@ -242,48 +231,51 @@ while True:
         print("[WARNING] Failed to read frame.")
         continue
 
-    # Mirror view
     frame = cv2.flip(frame, 1)
 
     full_view = frame.copy()
     frame_h, frame_w = frame.shape[:2]
 
-    rgb_full = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-
-    # -----------------------------
-    # Stage 1: Detect human/person using MediaPipe Pose
-    # -----------------------------
-    pose_results = pose.process(rgb_full)
-
-    person_bbox = None
     crop_view = np.zeros_like(frame)
-    crop_view[:] = (20, 20, 20)
+    crop_view[:] = (25, 25, 25)
 
     detected_gestures = []
 
-    if pose_results.pose_landmarks:
-        person_bbox = get_person_bbox_from_pose(
-            pose_results.pose_landmarks,
-            frame_w,
-            frame_h
+    # -----------------------------
+    # Stage 1: face detection
+    # -----------------------------
+    rgb_full = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+    face_results = face_detector.process(rgb_full)
+
+    person_crop_box = None
+
+    if face_results.detections:
+        # Use the highest-confidence face
+        best_detection = max(
+            face_results.detections,
+            key=lambda d: d.score[0]
         )
 
-        mp_drawing.draw_landmarks(
-            full_view,
-            pose_results.pose_landmarks,
-            mp_pose.POSE_CONNECTIONS
-        )
+        face_box = get_face_bbox(best_detection, frame_w, frame_h)
+        fx1, fy1, fx2, fy2 = face_box
 
-    if person_bbox is not None:
-        x1, y1, x2, y2 = person_bbox
+        cv2.rectangle(full_view, (fx1, fy1), (fx2, fy2), (255, 255, 0), 2)
+        draw_text(full_view, "FACE / HUMAN PRESENT", (fx1, max(25, fy1 - 10)), (255, 255, 0))
+
+        person_crop_box = make_person_crop_from_face(face_box, frame_w, frame_h)
+
+    # -----------------------------
+    # Stage 2: crop around person and run hands
+    # -----------------------------
+    if person_crop_box is not None:
+        x1, y1, x2, y2 = person_crop_box
 
         cv2.rectangle(full_view, (x1, y1), (x2, y2), (0, 255, 255), 2)
-        draw_text_box(full_view, "PERSON / HUMAN CROP", (x1, max(25, y1 - 10)), (0, 255, 255))
+        draw_text(full_view, "PERSON CROP", (x1, max(50, y1 - 10)), (0, 255, 255))
 
         person_crop = frame[y1:y2, x1:x2].copy()
 
         if person_crop.size > 0:
-            # Upscale crop so MediaPipe Hands sees the hands larger
             crop_for_hands = cv2.resize(
                 person_crop,
                 None,
@@ -296,10 +288,6 @@ while True:
             crop_h, crop_w = crop_view.shape[:2]
 
             rgb_crop = cv2.cvtColor(crop_for_hands, cv2.COLOR_BGR2RGB)
-
-            # -----------------------------
-            # Stage 2: Run hand recognition on cropped human box
-            # -----------------------------
             hand_results = hands.process(rgb_crop)
 
             if hand_results.multi_hand_landmarks:
@@ -308,7 +296,6 @@ while True:
                     gesture = classify_gesture(fingers)
                     detected_gestures.append(gesture)
 
-                    # Draw on crop image
                     mp_drawing.draw_landmarks(
                         crop_view,
                         hand_landmarks,
@@ -321,12 +308,12 @@ while True:
                         crop_h
                     )
 
-                    cv2.rectangle(crop_view, (hx1, hy1), (hx2, hy2), (0, 255, 0), 2)
-
                     label = "Hand {}: {}".format(hand_id + 1, gesture)
-                    draw_text_box(crop_view, label, (hx1, max(25, hy1 - 10)), (0, 255, 0))
 
-                    # Project hand bbox back to original full image
+                    cv2.rectangle(crop_view, (hx1, hy1), (hx2, hy2), (0, 255, 0), 2)
+                    draw_text(crop_view, label, (hx1, max(25, hy1 - 10)), (0, 255, 0))
+
+                    # Project hand box back to original frame
                     full_hx1 = int(x1 + hx1 / CROP_UPSCALE)
                     full_hy1 = int(y1 + hy1 / CROP_UPSCALE)
                     full_hx2 = int(x1 + hx2 / CROP_UPSCALE)
@@ -340,23 +327,24 @@ while True:
                         2
                     )
 
-                    draw_text_box(
+                    draw_text(
                         full_view,
                         label,
                         (full_hx1, max(25, full_hy1 - 10)),
                         (0, 255, 0)
                     )
 
+                    print(label, fingers)
+
             else:
-                draw_text_box(crop_view, "NO HAND DETECTED IN PERSON CROP", (20, 40), (0, 0, 255))
+                draw_text(crop_view, "HUMAN FOUND - NO HAND DETECTED", (20, 40), (0, 0, 255))
 
     else:
-        draw_text_box(full_view, "NO PERSON DETECTED BY POSE", (20, 40), (0, 0, 255))
-        draw_text_box(crop_view, "NO PERSON CROP", (20, 40), (0, 0, 255))
-
+        draw_text(full_view, "NO FACE / HUMAN DETECTED", (20, 40), (0, 0, 255))
+        draw_text(crop_view, "NO PERSON CROP", (20, 40), (0, 0, 255))
 
     # -----------------------------
-    # FPS + display info
+    # FPS and side-by-side display
     # -----------------------------
     current_time = time.time()
     fps = 1.0 / max(current_time - prev_time, 1e-6)
@@ -367,20 +355,18 @@ while True:
     else:
         gesture_text = "Gestures: NONE"
 
-    draw_text_box(full_view, "FPS: {:.1f}".format(fps), (20, frame_h - 20), (255, 0, 0))
-    draw_text_box(full_view, gesture_text, (20, frame_h - 55), (0, 255, 0))
+    draw_text(full_view, "Original + Human Detection", (20, 25), (255, 255, 255))
+    draw_text(crop_view, "Cropped Person + Hands", (20, 25), (255, 255, 255))
 
-    draw_text_box(full_view, "Original + Person Detection", (20, 25), (255, 255, 255))
-    draw_text_box(crop_view, "Person Crop + Hand Gesture Detection", (20, 25), (255, 255, 255))
+    draw_text(full_view, "FPS: {:.1f}".format(fps), (20, frame_h - 20), (255, 0, 0))
+    draw_text(full_view, gesture_text, (20, frame_h - 55), (0, 255, 0))
 
-    # Side-by-side display
-    display_h = 480
-    left_panel = resize_to_height(full_view, display_h)
-    right_panel = resize_to_height(crop_view, display_h)
+    left_panel = resize_to_height(full_view, 480)
+    right_panel = resize_to_height(crop_view, 480)
 
     side_by_side = cv2.hconcat([left_panel, right_panel])
 
-    cv2.imshow("Person Crop Hand Gesture Recognition", side_by_side)
+    cv2.imshow("Human Crop + MediaPipe Hand Gesture", side_by_side)
 
     key = cv2.waitKey(1) & 0xFF
 
@@ -390,7 +376,7 @@ while True:
 
 cap.release()
 cv2.destroyAllWindows()
-pose.close()
+face_detector.close()
 hands.close()
 
 print("Done.")
